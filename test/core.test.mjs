@@ -9,6 +9,10 @@ import {
   MODALITIES,
   NPM,
   TZ_OFFSET_MS,
+  USAGE_ACTION_REFRESH,
+  USAGE_REFRESH_DEFAULT_MINUTES,
+  USAGE_REFRESH_MAX_MINUTES,
+  USAGE_REFRESH_MIN_MINUTES,
   apiBase,
   baseFor,
   buildUsage,
@@ -26,8 +30,13 @@ import {
   keyOf,
   limitFor,
   modelsFromRows,
+  sanitizeUsageEntry,
   toModel,
   todayTokens,
+  usageBackoffMs,
+  usageCacheDue,
+  usageDayKey,
+  usageRefreshIntervalMs,
   windowResetMs,
   windowSpanSecs,
 } from "../core.mjs"
@@ -614,4 +623,235 @@ test("buildUsage: token row switch and fallbacks", () => {
   // a zero-usage day still shows a Tokens row, without a cache rate
   const zero = buildUsage({ ...base, summary: null, byModelToday: { data: [] }, tokenRow: true })
   assert.deepEqual(zero.windows[3], { name: "Tokens", aside: true, display: "今日 0 tokens · 0 次请求" })
+})
+
+test("buildUsage: an explicit tokens reading (cached usage) overrides summary/by-model", () => {
+  const tokens = { total: 1234, requests: 7, cached: 100, rate: 0.5 }
+  const u = buildUsage({ now: NOW, credits: { today: 1, week: 2, month: 3 }, tokens, summary: SUMMARY_TODAY })
+  assert.equal(u.windows[3].name, "Tokens")
+  assert.equal(u.windows[3].display, "今日 1.2K tokens · 7 次请求 · 缓存命中 50%")
+
+  // null tokens → no Tokens row, even when a summary is present
+  assert.equal(buildUsage({ now: NOW, credits: { today: 1 }, tokens: null, summary: SUMMARY_TODAY }).windows.length, 3)
+
+  // undefined → computed from summary as before
+  assert.equal(buildUsage({ now: NOW, credits: { today: 1 }, summary: SUMMARY_TODAY }).windows.length, 4)
+})
+
+test("usageRefreshIntervalMs: default 60 minutes, clamped to 5–720", () => {
+  assert.equal(USAGE_REFRESH_DEFAULT_MINUTES, 60)
+  assert.equal(USAGE_REFRESH_MIN_MINUTES, 5)
+  assert.equal(USAGE_REFRESH_MAX_MINUTES, 720)
+  assert.equal(USAGE_ACTION_REFRESH, "refresh")
+  assert.equal(usageRefreshIntervalMs(undefined), 60 * 60_000)
+  assert.equal(usageRefreshIntervalMs({}), 60 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 30 }), 30 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: "45" }), 45 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 5 }), 5 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 720 }), 720 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 0 }), 5 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: -10 }), 5 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 4.9 }), 5 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 721 }), 720 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 99999 }), 720 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: "abc" }), 60 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: null }), 60 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: true }), 60 * 60_000)
+  assert.equal(usageRefreshIntervalMs({ usageRefreshMinutes: 5.5 }), Math.round(5.5 * 60_000))
+})
+
+test("usageDayKey: the gateway's day is UTC+8", () => {
+  assert.equal(usageDayKey(Date.UTC(2026, 11, 17, 15, 59, 59, 999)), "2026-12-17")
+  assert.equal(usageDayKey(Date.UTC(2026, 11, 17, 16, 0, 0, 0)), "2026-12-18")
+  assert.equal(usageDayKey(0), "1970-01-01")
+  assert.equal(usageDayKey("nope"), "")
+  assert.equal(usageDayKey(undefined), "")
+  assert.equal(usageDayKey(NaN), "")
+  assert.equal(usageDayKey(Infinity), "")
+  // outside the Date range or outside years 0000–9999: no calendar day, never a throw
+  assert.equal(usageDayKey(1e16), "")
+  assert.equal(usageDayKey(-1e16), "")
+  assert.equal(usageDayKey(-8.64e15), "")
+  assert.equal(usageDayKey(8.64e15), "")
+  assert.equal(usageDayKey(1e15), "")
+  assert.equal(usageDayKey(Date.UTC(10000, 0, 1)), "")
+  assert.equal(usageDayKey(Date.UTC(-1, 0, 1)), "")
+})
+
+test("usageBackoffMs: exponential 1,2,4… minutes capped at 60 minutes and the interval", () => {
+  const min = 60_000
+  assert.equal(usageBackoffMs(1), 1 * min)
+  assert.equal(usageBackoffMs(2), 2 * min)
+  assert.equal(usageBackoffMs(3), 4 * min)
+  assert.equal(usageBackoffMs(4), 8 * min)
+  assert.equal(usageBackoffMs(5), 16 * min)
+  assert.equal(usageBackoffMs(6), 32 * min)
+  assert.equal(usageBackoffMs(7), 60 * min)
+  assert.equal(usageBackoffMs(50), 60 * min)
+  assert.equal(usageBackoffMs(0), 1 * min)
+  assert.equal(usageBackoffMs(-3), 1 * min)
+  assert.equal(usageBackoffMs("3"), 4 * min)
+  assert.equal(usageBackoffMs(1, 5 * min), 1 * min)
+  assert.equal(usageBackoffMs(3, 5 * min), 4 * min)
+  assert.equal(usageBackoffMs(4, 5 * min), 5 * min)
+  assert.equal(usageBackoffMs(10, 5 * min), 5 * min)
+  assert.equal(usageBackoffMs(7, 30 * min), 30 * min)
+  assert.equal(usageBackoffMs(7, 720 * min), 60 * min)
+  assert.equal(usageBackoffMs(1, 0), 1 * min)
+})
+
+test("usageCacheDue: first read, new UTC+8 day, interval, and failure backoff", () => {
+  const min = 60_000
+  const interval = 60 * min
+  const t0 = Date.UTC(2026, 11, 17, 2, 0, 0) // 2026-12-17 10:00 UTC+8
+  const fresh = { reading: {}, updatedAt: t0, attemptedAt: t0, day: "2026-12-17", failures: 0 }
+
+  assert.deepEqual(usageCacheDue(null, t0, interval), { due: true, reason: "first", resetFailures: false })
+  assert.deepEqual(usageCacheDue({}, t0, interval), { due: true, reason: "first", resetFailures: false })
+
+  assert.deepEqual(usageCacheDue(fresh, t0 + 59 * min, interval), {
+    due: false,
+    reason: "interval",
+    at: t0 + 60 * min,
+    resetFailures: false,
+  })
+  assert.equal(usageCacheDue(fresh, t0 + 60 * min, interval).due, true)
+  // changing the interval moves the due time from the last reading's timestamp
+  assert.equal(usageCacheDue(fresh, t0 + 30 * min, 30 * min).due, true)
+  assert.equal(usageCacheDue(fresh, t0 + 29 * min, 30 * min).due, false)
+
+  // a new UTC+8 day is due at once, even inside the interval, and resets the backoff
+  const late = Date.UTC(2026, 11, 17, 15, 50, 0) // 23:50 UTC+8
+  const lateEntry = { ...fresh, updatedAt: late, attemptedAt: late, day: usageDayKey(late) }
+  assert.equal(usageCacheDue(lateEntry, late + 5 * min, interval).due, false)
+  assert.deepEqual(usageCacheDue(lateEntry, late + 15 * min, interval), {
+    due: true,
+    reason: "day",
+    resetFailures: true,
+  })
+  assert.equal(usageCacheDue({ ...fresh, day: "" }, t0 + min, interval).reason, "day")
+
+  // failures wait 1, 2, 4… minutes after the attempt instead of the interval
+  const failed1 = { ...fresh, failures: 1 }
+  assert.equal(usageCacheDue(failed1, t0 + 30 * 1000, interval).due, false)
+  assert.equal(usageCacheDue(failed1, t0 + 60 * 1000, interval).due, true)
+  const failed2 = { ...fresh, failures: 2 }
+  const d2 = usageCacheDue(failed2, t0 + 119 * 1000, interval)
+  assert.equal(d2.due, false)
+  assert.equal(d2.reason, "backoff")
+  assert.equal(d2.at, t0 + 120 * 1000)
+  assert.equal(usageCacheDue(failed2, t0 + 120 * 1000, interval).due, true)
+
+  // a 5-minute interval caps the backoff at 5 minutes
+  const failed6 = { ...fresh, failures: 6 }
+  assert.equal(usageCacheDue(failed6, t0 + 4 * min, 5 * min).due, false)
+  assert.equal(usageCacheDue(failed6, t0 + 5 * min, 5 * min).due, true)
+
+  // timestamps ahead of the clock (clock adjusted back, corrupt file) never freeze reads
+  const futureGood = { ...fresh, updatedAt: t0 + 10 * min, attemptedAt: t0 + 10 * min }
+  const dueGood = usageCacheDue(futureGood, t0, interval)
+  assert.equal(dueGood.due, true)
+  assert.equal(dueGood.reason, "interval")
+  const futureFail = { ...fresh, failures: 2, attemptedAt: t0 + 10 * min }
+  const dueFail = usageCacheDue(futureFail, t0, interval)
+  assert.equal(dueFail.due, true)
+  assert.equal(dueFail.reason, "backoff")
+  assert.equal(dueFail.resetFailures, false)
+  // an unreasonably far future day is not today's day
+  const futureDay = { ...fresh, updatedAt: Date.UTC(2100, 0, 1), attemptedAt: Date.UTC(2100, 0, 1), day: "2100-01-01" }
+  const dueDay = usageCacheDue(futureDay, t0, interval)
+  assert.equal(dueDay.due, true)
+  assert.equal(dueDay.reason, "day")
+  assert.equal(dueDay.resetFailures, true)
+})
+
+test("sanitizeUsageEntry validates the persisted cache entry", () => {
+  assert.equal(sanitizeUsageEntry(null), null)
+  assert.equal(sanitizeUsageEntry({}), null)
+  assert.equal(sanitizeUsageEntry({ reading: {}, updatedAt: 0 }), null)
+
+  const t0 = Date.UTC(2026, 11, 17, 2, 0, 0) // 2026-12-17 10:00 UTC+8
+  const entry = sanitizeUsageEntry({
+    reading: {
+      credits: { today: "7", week: null, month: 120 },
+      consumer: " api-key-abc ",
+      tokens: { total: 4500000, requests: 1234, cached: 3360000, rate: 0.8 },
+    },
+    updatedAt: t0,
+    attemptedAt: t0,
+    day: "2026-12-17",
+    failures: 0,
+    lastError: "",
+    refused: false,
+  })
+  assert.deepEqual(entry, {
+    reading: {
+      credits: { today: 7, week: null, month: 120 },
+      consumer: "api-key-abc",
+      tokens: { total: 4500000, requests: 1234, cached: 3360000, rate: 0.8 },
+    },
+    updatedAt: t0,
+    attemptedAt: t0,
+    day: "2026-12-17",
+    failures: 0,
+    lastError: "",
+    refused: false,
+  })
+
+  // a reading needs its timestamp; without one it is dropped, leaving a failure entry
+  const noTime = sanitizeUsageEntry({ reading: entry.reading, attemptedAt: 2000, failures: 2, lastError: "boom", refused: true })
+  assert.equal(noTime.reading, undefined)
+  assert.equal(noTime.updatedAt, 0)
+  assert.equal(noTime.attemptedAt, 2000)
+  assert.equal(noTime.day, usageDayKey(2000))
+  assert.equal(noTime.failures, 2)
+  assert.equal(noTime.refused, true)
+  assert.equal(sanitizeUsageEntry({ reading: entry.reading }), null)
+
+  // attemptedAt falls back to updatedAt; day falls back to the attempt's day
+  const fallback = sanitizeUsageEntry({ reading: entry.reading, updatedAt: 3000 })
+  assert.equal(fallback.attemptedAt, 3000)
+  assert.equal(fallback.day, usageDayKey(3000))
+
+  // unusable tokens are dropped; failures are clamped; a long error is cut
+  const odd = sanitizeUsageEntry({
+    reading: { credits: { today: 1 }, tokens: { total: "x" } },
+    updatedAt: 4000,
+    failures: 999,
+    lastError: "e".repeat(500),
+  })
+  assert.equal(odd.reading.tokens, null)
+  assert.equal(odd.reading.credits.week, null)
+  assert.equal(odd.failures, 50)
+  assert.equal(odd.lastError.length, 300)
+
+  // hostile or out-of-range timestamps never throw; an unusable reading is dropped
+  assert.equal(sanitizeUsageEntry({ reading: entry.reading, updatedAt: 1e16, attemptedAt: 1e16 }), null)
+  assert.equal(sanitizeUsageEntry({ updatedAt: 1e16 }), null)
+  assert.equal(sanitizeUsageEntry({ attemptedAt: -1e16 }), null)
+  const badReading = sanitizeUsageEntry({ reading: entry.reading, updatedAt: 1e16, attemptedAt: 3000 })
+  assert.equal(badReading.reading, undefined)
+  assert.equal(badReading.updatedAt, 0)
+  assert.equal(badReading.attemptedAt, 3000)
+  assert.equal(sanitizeUsageEntry({ reading: entry.reading, updatedAt: Date.UTC(10000, 0, 1) }), null)
+
+  // updatedAt can never be newer than attemptedAt
+  const clamped = sanitizeUsageEntry({ reading: entry.reading, updatedAt: t0 + 3600_000, attemptedAt: t0 })
+  assert.equal(clamped.updatedAt, t0)
+  assert.equal(clamped.attemptedAt, t0)
+  assert.equal(clamped.reading.credits.today, 7)
+
+  // a stored day that disagrees with attemptedAt (or is malformed) is recomputed
+  assert.equal(sanitizeUsageEntry({ ...entry, day: "1999-01-01" }).day, "2026-12-17")
+  assert.equal(sanitizeUsageEntry({ ...entry, day: "not-a-day" }).day, "2026-12-17")
+  assert.equal(sanitizeUsageEntry({ ...entry, day: "" }).day, "2026-12-17")
+  const future = sanitizeUsageEntry({
+    reading: entry.reading,
+    updatedAt: Date.UTC(2100, 0, 1),
+    attemptedAt: Date.UTC(2100, 0, 1),
+    day: "2026-12-17",
+  })
+  assert.equal(future.day, "2100-01-01")
+  assert.equal(usageCacheDue(future, t0).due, true)
+  assert.equal(usageCacheDue(future, t0).reason, "day")
 })

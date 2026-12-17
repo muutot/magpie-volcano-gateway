@@ -26,8 +26,18 @@ export const WINDOWS = [
   { key: "month", name: "This month", limitKey: "monthly" },
 ]
 
-// The switch's key must match the host's OPTION_KEY: /^[a-z0-9_-]{1,40}$/ (lowercase only;
-// a camelCase key such as "tokenRow" is silently dropped by optionsOf()).
+// Usage cache: auth.usage readings are kept per account and read again once per
+// interval (default 1 hour, settable from 5 minutes to 12 hours); crossing a UTC+8
+// day reads once, manual refreshes read at once, and failures back off.
+export const USAGE_REFRESH_DEFAULT_MINUTES = 60
+export const USAGE_REFRESH_MIN_MINUTES = 5
+export const USAGE_REFRESH_MAX_MINUTES = 12 * 60
+const USAGE_BACKOFF_BASE_MS = 60_000
+const USAGE_BACKOFF_MAX_MS = 60 * 60_000
+export const USAGE_ACTION_REFRESH = "refresh"
+
+// The switch's key must match the host's OPTION_KEY: /^[A-Za-z0-9_-]{1,40}$/.
+// Lowercase kebab-case is this plugin's convention, not a host requirement.
 export const TOKEN_ROW_OPTION = "token-row"
 // The switch magpie's provider editor shows under "Plugin options" (auth.options).
 export const AUTH_OPTIONS = [
@@ -159,6 +169,134 @@ export function windowSpanSecs(window, now = Date.now()) {
     return new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth() + 1, 0)).getUTCDate() * DAY_SECS
   }
   return DAY_SECS
+}
+
+// ---- usage cache --------------------------------------------------------------
+
+/**
+ * usageRefreshIntervalMs is how long a usage reading is kept before the gateway is
+ * read again. options.usageRefreshMinutes defaults to 60 minutes and is clamped to
+ * 5–720 minutes (12 hours); an unreadable value falls back to the default.
+ */
+export function usageRefreshIntervalMs(options) {
+  const n = finite(options?.usageRefreshMinutes)
+  const minutes =
+    n === undefined
+      ? USAGE_REFRESH_DEFAULT_MINUTES
+      : Math.min(USAGE_REFRESH_MAX_MINUTES, Math.max(USAGE_REFRESH_MIN_MINUTES, n))
+  return Math.round(minutes * 60_000)
+}
+
+/** usageDayKey is the gateway's UTC+8 calendar day (YYYY-MM-DD) at an epoch-ms instant. */
+export function usageDayKey(ms) {
+  const t = finite(ms)
+  if (t === undefined) return ""
+  const shifted = t + TZ_OFFSET_MS
+  if (!Number.isFinite(shifted) || Math.abs(shifted) > 8.64e15) return ""
+  const d = new Date(shifted)
+  if (Number.isNaN(d.getTime())) return ""
+  const iso = d.toISOString()
+  // Extended years (outside 0000–9999) are not calendar days this cache understands.
+  return /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0, 10) : ""
+}
+
+/**
+ * usageBackoffMs is how long after a failed (or partial) attempt the next automatic
+ * read waits: 1, 2, 4, 8 … minutes, capped at 60 minutes and at the refresh interval
+ * (so a 5-minute interval never waits more than 5 minutes).
+ */
+export function usageBackoffMs(failures, intervalMs = USAGE_REFRESH_DEFAULT_MINUTES * 60_000) {
+  const n = Math.max(1, Math.floor(finite(failures) ?? 1))
+  const raw = USAGE_BACKOFF_BASE_MS * 2 ** Math.min(n - 1, 20)
+  const interval = finite(intervalMs) ?? USAGE_REFRESH_DEFAULT_MINUTES * 60_000
+  const cap = Math.max(USAGE_BACKOFF_BASE_MS, Math.min(USAGE_BACKOFF_MAX_MS, interval))
+  return Math.min(raw, cap)
+}
+
+/**
+ * usageCacheDue says whether a cached account entry should be read from the gateway
+ * now: never read yet, a new UTC+8 day (one read when the day is crossed), the
+ * refresh interval since the last good reading, or the failure backoff since the
+ * last attempt. resetFailures marks a day-crossing read, whose failure starts a
+ * fresh backoff instead of extending yesterday's.
+ */
+export function usageCacheDue(entry, now, intervalMs = USAGE_REFRESH_DEFAULT_MINUTES * 60_000) {
+  if (!isObj(entry) || !(finite(entry.attemptedAt) > 0)) return { due: true, reason: "first", resetFailures: false }
+  const today = usageDayKey(now)
+  if (!str(entry.day) || entry.day !== today) return { due: true, reason: "day", resetFailures: true }
+  const failures = Math.max(0, Math.floor(finite(entry.failures) ?? 0))
+  if (failures > 0) {
+    const attemptedAt = finite(entry.attemptedAt)
+    // A timestamp ahead of the clock must not freeze retries (clock adjusted back, corrupt file).
+    if (attemptedAt > now) return { due: true, reason: "backoff", resetFailures: false }
+    const at = attemptedAt + usageBackoffMs(failures, intervalMs)
+    return { due: now >= at, reason: "backoff", at, resetFailures: false }
+  }
+  const updatedAt = finite(entry.updatedAt) ?? 0
+  if (updatedAt > now) return { due: true, reason: "interval", resetFailures: false }
+  const at = updatedAt + intervalMs
+  return { due: now >= at, reason: "interval", at, resetFailures: false }
+}
+
+/**
+ * sanitizeUsageEntry validates one account's persisted cache entry, returning null
+ * for anything unusable. A reading needs a positive updatedAt; an entry without a
+ * reading is kept when it records an attempt (the failure backoff). Credentials are
+ * never part of an entry.
+ */
+// A positive instant with a 4-digit UTC+8 calendar day; anything else (NaN, 1e16,
+// a Date outside 0000–9999) is unusable and must never throw.
+function usableInstant(v) {
+  const t = finite(v)
+  if (t === undefined || t <= 0) return undefined
+  return usageDayKey(t) ? t : undefined
+}
+
+export function sanitizeUsageEntry(raw) {
+  if (!isObj(raw)) return null
+  let updatedAt = usableInstant(raw.updatedAt) ?? 0
+  let attemptedAt = usableInstant(raw.attemptedAt) ?? updatedAt
+  // A reading can never be newer than the attempt that recorded it.
+  if (updatedAt > attemptedAt) updatedAt = attemptedAt
+  let reading = null
+  if (isObj(raw.reading) && updatedAt > 0) {
+    const c = isObj(raw.reading.credits) ? raw.reading.credits : {}
+    const credit = (k) => {
+      const v = c[k]
+      if (v === null || v === undefined) return null
+      return finite(v) ?? null
+    }
+    let tokens = null
+    if (isObj(raw.reading.tokens)) {
+      const total = finite(raw.reading.tokens.total)
+      const requests = finite(raw.reading.tokens.requests)
+      if (total !== undefined && requests !== undefined) {
+        const cached = finite(raw.reading.tokens.cached) ?? 0
+        const rate = finite(raw.reading.tokens.rate)
+        tokens = { total, requests, cached, ...(rate !== undefined ? { rate } : {}) }
+      }
+    }
+    reading = {
+      credits: { today: credit("today"), week: credit("week"), month: credit("month") },
+      consumer: str(raw.reading.consumer),
+      tokens,
+    }
+  }
+  if (!reading && !attemptedAt) return null
+  // day is the UTC+8 day of the last attempt; a stored value that disagrees (or is
+  // unreadable) is replaced so a corrupt day cannot pin stale data or an endless retry.
+  const computedDay = usageDayKey(attemptedAt)
+  const dayRaw = str(raw.day)
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(dayRaw) && dayRaw === computedDay ? dayRaw : computedDay
+  const failures = Math.max(0, Math.min(50, Math.floor(finite(raw.failures) ?? 0)))
+  return {
+    ...(reading ? { reading, updatedAt } : { updatedAt: 0 }),
+    attemptedAt,
+    day,
+    failures,
+    lastError: str(raw.lastError).slice(0, 300),
+    refused: raw.refused === true,
+  }
 }
 
 // ---- formatting ---------------------------------------------------------------
@@ -499,6 +637,8 @@ export function todayTokens(summary, byModel) {
  * buildUsage turns the readings into the usage result magpie's auth.usage returns.
  *
  * credits: { today, week, month } — Credit spent in each window (number), or null when unknown.
+ * tokens: a normalized todayTokens() result (used for a cached reading); when
+ *   undefined it is computed from summary / byModelToday.
  * limitOf(window) → the window's Credit limit (0 = none).
  *
  * A window with a limit is a real cap: used, amount and limit are set, and `aside`
@@ -516,6 +656,7 @@ export function buildUsage({
   consumer = "",
   summary = null,
   byModelToday = null,
+  tokens,
   limitOf,
   tokenRow = true,
 } = {}) {
@@ -568,7 +709,7 @@ export function buildUsage({
     }
   }
   if (tokenRow) {
-    const t = todayTokens(summary, byModelToday)
+    const t = tokens !== undefined ? tokens : todayTokens(summary, byModelToday)
     if (t) {
       const parts = [`今日 ${fmtTokens(t.total)} tokens`, `${fmtCount(t.requests)} 次请求`]
       const pct = fmtPct(t.rate)

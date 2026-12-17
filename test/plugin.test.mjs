@@ -1,9 +1,16 @@
-import { test } from "node:test"
+import { test, after } from "node:test"
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
 import { getEventListeners } from "node:events"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { promisify } from "node:util"
 
 import * as mod from "../index.mjs"
 import { VolcanoGatewayAuthPlugin, _internal } from "../index.mjs"
+import { USAGE_STATE_FILE, _resetUsageMemory, resolveUsageStateFile, usageAccountId } from "../store.mjs"
 import { startGateway } from "./mock-gateway.mjs"
 import {
   BY_MODEL_MONTH,
@@ -37,12 +44,54 @@ async function withGateway(routes, fn) {
   }
 }
 
+// Each plugin gets its own usage cache file unless the test names one (to check
+// persistence across restarts or a shared cache); the folder is removed after the run.
+let tmpRoot = ""
+let cacheSeq = 0
+function freshCacheFile() {
+  tmpRoot ||= fs.mkdtempSync(path.join(os.tmpdir(), "volcano-gateway-test-"))
+  return path.join(tmpRoot, `usage-cache-${++cacheSeq}.json`)
+}
+after(() => {
+  if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true })
+})
+
 /** A plugin with its config hook run; returns { hooks, info } where info is what magpie hands the hooks. */
 async function configured(options = {}, input = {}) {
-  const hooks = await VolcanoGatewayAuthPlugin(input, options)
+  const opts = { ...options }
+  if (!opts.cacheFile) opts.cacheFile = freshCacheFile()
+  const hooks = await VolcanoGatewayAuthPlugin(input, opts)
   const cfg = {}
   await hooks.config(cfg)
   return { hooks, cfg, info: cfg.provider[PROVIDER] }
+}
+
+// 2026-12-17 10:00 UTC+8, a Thursday.
+const T0 = Date.UTC(2026, 11, 17, 2, 0, 0)
+function makeClock(start = T0) {
+  let now = start
+  const fn = () => now
+  fn.advance = (ms) => {
+    now += ms
+  }
+  fn.set = (ms) => {
+    now = ms
+  }
+  return fn
+}
+const usageCalls = (gw) => gw.requests.filter((r) => r.path.startsWith("/v1/usage/")).length
+const readState = (file) => JSON.parse(fs.readFileSync(file, "utf8"))
+const stateEntries = (file) => Object.values(readState(file).accounts ?? {})
+const signedIn = (key = KEY) => ({ type: "api", key })
+const useUsage = (p, key = KEY, opts = {}) => p.hooks.auth.usage(async () => signedIn(key), p.info, opts)
+const useAction = (p, id = "refresh", opts = {}) => p.hooks.auth.action(async () => signedIn(), p.info, { id, ...opts })
+const execFileAsync = promisify(execFile)
+async function until(cond, ms = 2000) {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting for condition")
+    await new Promise((r) => setTimeout(r, 5))
+  }
 }
 
 async function closedPortRoot() {
@@ -303,7 +352,7 @@ test("auth.methods: a keyless API key prompt that validate() guards", async () =
   // The host's optionsOf() keeps only keys matching this pattern and labels up to 60 chars;
   // anything else is silently left out of the provider listing.
   for (const o of hooks.auth.options) {
-    assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
+    assert.match(o.key, /^[A-Za-z0-9_-]{1,40}$/)
     assert.ok(typeof o.label === "string" && o.label.trim().length > 0 && o.label.trim().length <= 60)
     assert.ok((o.description ?? "").length <= 300)
   }
@@ -380,15 +429,42 @@ test("authorize: without options.baseUrl it checks against the address the confi
   })
 })
 
+test("package metadata: declares an inline SVG provider icon", () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  const icon = pkg.magpie?.icon
+  assert.match(icon ?? "", /^data:image\/svg\+xml;base64,/)
+  const svg = Buffer.from(icon.slice(icon.indexOf(",") + 1), "base64").toString("utf8")
+  assert.match(svg, /^<svg\b/)
+  assert.ok(icon.length <= 1.5 * 1024 * 1024)
+})
+
+test("usage: reports the gateway consumer id as the account user", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const first = await p.hooks.auth.usage(async () => ({ type: "api", key: KEY }), p.info, {})
+    assert.equal(first.user, CONSUMER)
+    assert.equal(usageCalls(gw), 4)
+
+    // A restarted host with no auth metadata still reports the cached consumer id.
+    _resetUsageMemory(cacheFile)
+    const restarted = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const cached = await restarted.hooks.auth.usage(async () => ({ type: "api", key: KEY }), restarted.info, {})
+    assert.equal(cached.user, CONSUMER)
+    assert.equal(usageCalls(gw), 4)
+  })
+})
+
 test("loader: answers the gateway base and the saved key", async () => {
   await withGateway(gatewayRoutes(), async (gw) => {
     const { hooks, info } = await configured({ baseUrl: gw.root })
-    assert.deepEqual(await hooks.auth.loader(async () => ({ type: "api", key: KEY }), info), { baseURL: gw.base, apiKey: KEY })
+    assert.deepEqual(await hooks.auth.loader(async () => signedIn(KEY), info), { baseURL: gw.base, apiKey: KEY })
     assert.deepEqual(await hooks.auth.loader(async () => ({ type: "api", key: ` ${KEY} ` }), info), { baseURL: gw.base, apiKey: KEY })
     assert.deepEqual(await hooks.auth.loader(async () => ({ type: "api" }), info), {})
     assert.deepEqual(await hooks.auth.loader(async () => null, info), {})
     // no provider info: the configured baseUrl is still used
-    assert.deepEqual(await hooks.auth.loader(async () => ({ type: "api", key: KEY })), { baseURL: gw.base, apiKey: KEY })
+    assert.deepEqual(await hooks.auth.loader(async () => signedIn(KEY)), { baseURL: gw.base, apiKey: KEY })
   })
 })
 
@@ -396,7 +472,7 @@ test("usage: Credit windows from by-model and the Tokens row from the summary", 
   await withGateway(gatewayRoutes(), async (gw) => {
     const { hooks, info } = await configured({ baseUrl: gw.root })
     const before = Date.now()
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     const after = Date.now()
 
     assert.equal(u.plan, "按量计费")
@@ -452,7 +528,7 @@ test("usage: Credit limits turn windows into shares; per-account limits win", as
       weeklyCreditLimit: 300,
       monthlyCreditLimit: 1000,
     })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     const [today, week, month] = u.windows
     assert.equal(today.used, (CREDIT_TODAY / 50) * 100)
     assert.equal(today.amount, CREDIT_TODAY)
@@ -478,7 +554,7 @@ test("usage: Credit limits turn windows into shares; per-account limits win", as
       dailyCreditLimit: 50,
       limits: { [CONSUMER]: { daily: 10 } },
     })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info)
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info)
     const [today, week, month] = u.windows
     assert.equal(today.limit, 10)
     assert.equal(today.used, (CREDIT_TODAY / 10) * 100)
@@ -494,7 +570,7 @@ test("usage: Credit limits turn windows into shares; per-account limits win", as
 test("usage: a refused key comes back as signIn expired", async () => {
   await withGateway(gatewayRoutes({ key: OTHER_KEY }), async (gw) => {
     const { hooks, info } = await configured({ baseUrl: gw.root })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.signIn, "expired")
     assert.match(u.error, /HTTP 401/)
     assert.match(u.error, /请重新登录/)
@@ -506,7 +582,7 @@ test("usage: a refused key comes back as signIn expired", async () => {
 test("usage: total failure reports an error without a sign-in mark", async () => {
   await withGateway(() => ({ status: 500, text: "boom" }), async (gw) => {
     const { hooks, info } = await configured({ baseUrl: gw.root })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.error, "火山网关返回 HTTP 500")
     assert.deepEqual(u.windows, [])
     assert.equal(u.signIn, undefined)
@@ -515,7 +591,7 @@ test("usage: total failure reports an error without a sign-in mark", async () =>
 
   const root = await closedPortRoot()
   const { hooks, info } = await configured({ baseUrl: root })
-  const down = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+  const down = await hooks.auth.usage(async () => signedIn(KEY), info, {})
   assert.match(down.error, /^连不上火山网关/)
   assert.deepEqual(down.windows, [])
   assert.equal(down.signIn, undefined)
@@ -547,7 +623,7 @@ test("usage: 2xx answers that are not usage data report an error", async () => {
       },
       async (gw) => {
         const { hooks, info } = await configured({ baseUrl: gw.root })
-        const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+        const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
         assert.equal(u.error, "火山网关返回的用量数据无法解析", s.name)
         assert.deepEqual(u.windows, [], s.name)
         assert.equal(u.signIn, undefined, s.name)
@@ -564,7 +640,7 @@ test("usage: 2xx answers that are not usage data report an error", async () => {
     },
     async (gw) => {
       const { hooks, info } = await configured({ baseUrl: gw.root })
-      const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+      const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
       assert.equal(u.error, undefined)
       const [today, week, month, tokens] = u.windows
       assert.equal(today.display, "Credit 暂不可用")
@@ -584,7 +660,7 @@ test("usage: per-account limits survive a failed summary (consumer id from earli
   // nothing remembered yet: /v1/models is asked once for the consumer id it echoes
   await withGateway(summaryDown, async (gw) => {
     const { hooks, info } = await configured({ baseUrl: gw.root, dailyCreditLimit: 50, limits: { [CONSUMER]: { daily: 10 } } })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.error, undefined)
     assert.equal(u.user, CONSUMER)
     assert.equal(u.windows[0].limit, 10)
@@ -599,7 +675,7 @@ test("usage: per-account limits survive a failed summary (consumer id from earli
     const { hooks, info } = await configured({ baseUrl: gw.root, limits: { [CONSUMER]: { daily: 10 } } })
     const models = await hooks.provider.models(info, { auth: { type: "api", key: KEY } })
     assert.equal(models["deepseek-v4-flash"].id, "deepseek-v4-flash")
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.user, CONSUMER)
     assert.equal(u.windows[0].limit, 10)
     assert.equal(gw.requests.filter((r) => r.path === "/v1/models").length, 1)
@@ -610,7 +686,7 @@ test("usage: per-account limits survive a failed summary (consumer id from earli
     const { hooks, info } = await configured({ baseUrl: gw.root, limits: { [CONSUMER]: { weekly: 40 } } })
     const res = await hooks.auth.methods[0].authorize({ key: KEY })
     assert.equal(res.type, "success")
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.user, CONSUMER)
     assert.equal(u.windows[1].limit, 40)
     assert.equal(u.windows[1].used, (CREDIT_WEEK / 40) * 100)
@@ -625,7 +701,7 @@ test("usage: per-account limits survive a failed summary (consumer id from earli
     },
     async (gw) => {
       const { hooks, info } = await configured({ baseUrl: gw.root, dailyCreditLimit: 50, limits: { [CONSUMER]: { daily: 10 } } })
-      const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+      const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
       assert.equal(u.error, undefined)
       assert.equal(u.user, undefined)
       assert.equal(u.windows[0].limit, 50)
@@ -639,7 +715,7 @@ test("usage: per-account limits survive a failed summary (consumer id from earli
     const a = await configured({ baseUrl: gw.root })
     await a.hooks.auth.methods[0].authorize({ key: KEY })
     const { hooks, info } = await configured({ baseUrl: gw.root, limits: { [CONSUMER]: { daily: 10 } } })
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.user, CONSUMER, "the fresh plugin reads the id from /v1/models itself")
     assert.equal(u.windows[0].limit, 10)
   })
@@ -654,7 +730,7 @@ test("usage: partial failures still show what answered", async () => {
     },
     async (gw) => {
       const { hooks, info } = await configured({ baseUrl: gw.root })
-      const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+      const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
       assert.equal(u.error, undefined)
       assert.equal(u.user, undefined)
       assert.equal(u.windows.length, 4)
@@ -674,7 +750,7 @@ test("usage: partial failures still show what answered", async () => {
     },
     async (gw) => {
       const { hooks, info } = await configured({ baseUrl: gw.root, weeklyCreditLimit: 300 })
-      const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+      const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
       assert.equal(u.error, undefined)
       const [today, week, month] = u.windows
       assert.equal("amount" in today, false)
@@ -697,7 +773,7 @@ test("usage: partial failures still show what answered", async () => {
     },
     async (gw) => {
       const { hooks, info } = await configured({ baseUrl: gw.root, dailyCreditLimit: 50 })
-      const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+      const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
       const [today] = u.windows
       assert.equal(today.limit, 50)
       assert.equal(today.display, "— / 50 积分（Credit 暂不可用）")
@@ -718,7 +794,7 @@ test("usage: the token row follows the provider switch (input.magpie.option)", a
       },
     }
     const { hooks, info } = await configured({ baseUrl: gw.root }, input)
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.windows.length, 3)
     assert.deepEqual(calls, [[PROVIDER, TOKEN_ROW_OPTION]])
     assert.ok(!u.windows.some((w) => w.name === "Tokens"))
@@ -727,7 +803,7 @@ test("usage: the token row follows the provider switch (input.magpie.option)", a
   await withGateway(gatewayRoutes(), async (gw) => {
     const input = { magpie: { option: () => true } }
     const { hooks, info } = await configured({ baseUrl: gw.root }, input)
-    const u = await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, {})
+    const u = await hooks.auth.usage(async () => signedIn(KEY), info, {})
     assert.equal(u.windows.length, 4)
     assert.equal(u.windows[3].name, "Tokens")
   })
@@ -740,9 +816,1023 @@ test("usage: no key or an already-aborted caller returns nothing and asks nothin
     assert.deepEqual(await hooks.auth.usage(async () => ({ type: "api", key: "" }), info, {}), {})
     const ac = new AbortController()
     ac.abort()
-    assert.deepEqual(await hooks.auth.usage(async () => ({ type: "api", key: KEY }), info, { signal: ac.signal }), {})
+    assert.deepEqual(await hooks.auth.usage(async () => signedIn(KEY), info, { signal: ac.signal }), {})
     assert.equal(gw.requests.length, 0)
   })
+})
+
+test("usage cache: one fetch per interval, timestamp kept across restarts", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+
+    const first = await useUsage(p0)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(first.user, CONSUMER)
+    assert.equal(first.plan, "按量计费")
+    assert.deepEqual(
+      first.windows.map((w) => w.display),
+      ["7 积分", "25 积分", "120 积分", "今日 4.5M tokens · 1,234 次请求 · 缓存命中 80%"]
+    )
+    assert.deepEqual(first.actions.map((a) => a.id), ["refresh"])
+    assert.equal(first.actions[0].label, "Refresh usage now")
+    assert.equal(first.actions[0].labels.zh, "立即刷新用量")
+
+    assert.equal(readState(cacheFile).version, 1)
+    const entries = stateEntries(cacheFile)
+    assert.equal(entries.length, 1)
+    const [entry] = entries
+    assert.equal(entry.updatedAt, T0)
+    assert.equal(entry.attemptedAt, T0)
+    assert.equal(entry.day, "2026-12-17")
+    assert.equal(entry.failures, 0)
+    assert.equal(entry.lastError, "")
+    assert.equal(entry.refused, false)
+    assert.equal(entry.reading.consumer, CONSUMER)
+    assert.deepEqual(entry.reading.credits, { today: CREDIT_TODAY, week: CREDIT_WEEK, month: CREDIT_MONTH })
+    assert.deepEqual(entry.reading.tokens, { total: 4500000, requests: 1234, cached: 3360000, rate: 0.8 })
+    assert.equal(fs.readFileSync(cacheFile, "utf8").includes(KEY), false, "the API key is never written to the cache")
+
+    // within the interval the same plugin is served from the cache
+    clock.advance(30 * 60_000)
+    const cached = await useUsage(p0)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(cached.windows[0].display, "7 积分")
+    assert.deepEqual(cached.actions.map((a) => a.id), ["refresh"])
+
+    // a restarted host (fresh plugin) honours the stored timestamp: still cached at 40 and 59 minutes
+    clock.advance(10 * 60_000) // T0 + 40m
+    _resetUsageMemory(cacheFile)
+    const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const afterRestart = await useUsage(p1)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(afterRestart.user, CONSUMER)
+    assert.equal(afterRestart.windows[2].display, "120 积分")
+
+    clock.advance(19 * 60_000) // T0 + 59m
+    _resetUsageMemory(cacheFile)
+    const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p2)
+    assert.equal(usageCalls(gw), 4)
+
+    // at one hour the next read runs, and its timestamp becomes the new anchor
+    clock.advance(60_000) // T0 + 60m
+    _resetUsageMemory(cacheFile)
+    const p3 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const refreshed = await useUsage(p3)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(refreshed.windows[0].display, "7 积分")
+    const [entry2] = stateEntries(cacheFile)
+    assert.equal(entry2.updatedAt, T0 + 60 * 60_000)
+    assert.equal(entry2.attemptedAt, T0 + 60 * 60_000)
+    assert.equal(entry2.failures, 0)
+
+    clock.advance(30 * 60_000)
+    _resetUsageMemory(cacheFile)
+    const p4 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p4)
+    assert.equal(usageCalls(gw), 8, "the new timestamp survives another restart")
+  })
+})
+
+test("usage cache: the refresh interval option is clamped to 5–720 minutes", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    for (const [minutes, earlyMin, dueMin] of [
+      [1, 4, 5],
+      [9999, 719, 720],
+      [30, 29, 30],
+    ]) {
+      const before = usageCalls(gw)
+      const clock = makeClock(T0)
+      const cacheFile = freshCacheFile()
+      const options = { baseUrl: gw.root, now: clock, cacheFile, usageRefreshMinutes: minutes }
+      const p0 = await configured(options)
+      await useUsage(p0)
+      assert.equal(usageCalls(gw) - before, 4, `${minutes}m: first read`)
+
+      clock.advance(earlyMin * 60_000)
+      _resetUsageMemory(cacheFile)
+      const p1 = await configured(options)
+      await useUsage(p1)
+      assert.equal(usageCalls(gw) - before, 4, `${minutes}m: cached just before ${dueMin}m`)
+
+      clock.advance((dueMin - earlyMin) * 60_000)
+      _resetUsageMemory(cacheFile)
+      const p2 = await configured(options)
+      await useUsage(p2)
+      assert.equal(usageCalls(gw) - before, 8, `${minutes}m: refreshed at ${dueMin}m`)
+    }
+  })
+})
+
+test("usage cache: crossing the UTC+8 day reads once, even within the interval", async () => {
+  // 2026-12-17 23:50 UTC+8
+  const late = Date.UTC(2026, 11, 17, 15, 50, 0)
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(late)
+    const cacheFile = freshCacheFile()
+    const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p0)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(stateEntries(cacheFile)[0].day, "2026-12-17")
+
+    // 2026-12-18 00:05 UTC+8: ten minutes after the last read, but a new day
+    clock.advance(15 * 60_000)
+    _resetUsageMemory(cacheFile)
+    const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const nextDay = await useUsage(p1)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(nextDay.error, undefined)
+    assert.equal(nextDay.windows[0].display, "7 积分")
+    const [entry] = stateEntries(cacheFile)
+    assert.equal(entry.day, "2026-12-18")
+    assert.equal(entry.updatedAt, late + 15 * 60_000)
+    assert.equal(entry.failures, 0)
+
+    // later on the new day the interval applies again
+    clock.advance(5 * 60_000)
+    _resetUsageMemory(cacheFile)
+    const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const again = await useUsage(p2)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(again.windows[0].display, "7 积分")
+  })
+})
+
+test("usage cache: a failed day-crossing read is not served yesterday's figures and backs off", async () => {
+  const late = Date.UTC(2026, 11, 17, 15, 50, 0)
+  let mode = "ok"
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => (mode === "fail" ? { status: 500, text: "boom" } : routes(call)),
+    async (gw) => {
+      const clock = makeClock(late)
+      const cacheFile = freshCacheFile()
+      const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p0)
+      assert.equal(usageCalls(gw), 4)
+
+      clock.advance(15 * 60_000) // 00:05 UTC+8, next day
+      mode = "fail"
+      _resetUsageMemory(cacheFile)
+      const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const failed = await useUsage(p1)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(failed.error, "火山网关返回 HTTP 500")
+      assert.equal(failed.signIn, undefined)
+      assert.deepEqual(failed.windows, [])
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.day, "2026-12-18")
+      assert.equal(entry.failures, 1)
+      assert.equal(entry.updatedAt, late, "the old reading is kept for the record, not shown")
+
+      // 30 s later: inside the 1-minute backoff, same error, no request
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const waiting = await useUsage(p2)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(waiting.error, "火山网关返回 HTTP 500")
+      assert.deepEqual(waiting.windows, [])
+
+      // 1 minute after the failed attempt: retried, still failing, backoff doubles
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p3 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const failedAgain = await useUsage(p3)
+      assert.equal(usageCalls(gw), 12)
+      assert.equal(failedAgain.error, "火山网关返回 HTTP 500")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 2)
+
+      // two minutes later it recovers
+      mode = "ok"
+      clock.advance(2 * 60_000)
+      _resetUsageMemory(cacheFile)
+      const p4 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const recovered = await useUsage(p4)
+      assert.equal(usageCalls(gw), 16)
+      assert.equal(recovered.error, undefined)
+      assert.equal(recovered.windows[0].display, "7 积分")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.day, "2026-12-18")
+      assert.equal(entry.updatedAt, clock())
+    }
+  )
+})
+
+test("usage cache: failures back off exponentially and keep serving the same day's cached reading", async () => {
+  let mode = "ok"
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => (mode === "fail" ? { status: 502, text: "bad gateway" } : routes(call)),
+    async (gw) => {
+      const clock = makeClock(T0)
+      const cacheFile = freshCacheFile()
+      const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p0)
+      assert.equal(usageCalls(gw), 4)
+
+      // at the hourly refresh the gateway fails: one round tried, cached figures still shown
+      clock.advance(60 * 60_000)
+      mode = "fail"
+      _resetUsageMemory(cacheFile)
+      const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const stale = await useUsage(p1)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(stale.error, undefined)
+      assert.equal(stale.user, CONSUMER)
+      assert.equal(stale.windows[0].display, "7 积分")
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 1)
+      assert.equal(entry.updatedAt, T0)
+      const firstFailAt = clock()
+
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const cached = await useUsage(p2)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(cached.windows[0].display, "7 积分")
+
+      // backoff 1: retry after 1 minute, fails again → backoff 2 minutes
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p3 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p3)
+      assert.equal(usageCalls(gw), 12)
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 2)
+      assert.equal(entry.attemptedAt, firstFailAt + 60_000)
+      const secondFailAt = clock()
+
+      clock.advance(60_000)
+      _resetUsageMemory(cacheFile)
+      const p4 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p4)
+      assert.equal(usageCalls(gw), 12, "still inside the 2-minute backoff")
+
+      clock.advance(60_000)
+      _resetUsageMemory(cacheFile)
+      const p5 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p5)
+      assert.equal(usageCalls(gw), 16)
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 3)
+      assert.equal(entry.attemptedAt, secondFailAt + 2 * 60_000)
+
+      // backoff 3: retry after 4 minutes; this time the gateway answers
+      mode = "ok"
+      clock.advance(4 * 60_000)
+      _resetUsageMemory(cacheFile)
+      const p6 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const fresh = await useUsage(p6)
+      assert.equal(usageCalls(gw), 20)
+      assert.equal(fresh.error, undefined)
+      assert.equal(fresh.windows[0].display, "7 积分")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.updatedAt, clock())
+      assert.equal(entry.lastError, "")
+
+      // a good read resets the hourly schedule
+      clock.advance(60_000)
+      _resetUsageMemory(cacheFile)
+      const p7 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p7)
+      assert.equal(usageCalls(gw), 20)
+    }
+  )
+})
+
+test("usage cache: first failure has nothing to show, backs off, and manual ask bypasses it; refusal always asks for sign-in", async () => {
+  let mode = "fail"
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (mode === "fail") return { status: 500, text: "boom" }
+      if (mode === "refuse") return { status: 401, text: "Consumer authentication failed." }
+      return routes(call)
+    },
+    async (gw) => {
+      const clock = makeClock(T0)
+      const cacheFile = freshCacheFile()
+      const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const first = await useUsage(p0)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(first.error, "火山网关返回 HTTP 500")
+      assert.deepEqual(first.windows, [])
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.updatedAt, 0)
+      assert.equal(entry.attemptedAt, T0)
+      assert.equal(entry.failures, 1)
+      assert.equal(entry.refused, false)
+
+      // 30 s later: backoff holds, the stored error is returned without asking the gateway
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const held = await useUsage(p1)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(held.error, "火山网关返回 HTTP 500")
+      assert.deepEqual(held.windows, [])
+
+      // an explicit ask (manual refresh) ignores the backoff
+      const asked = await useUsage(p0, KEY, { asked: true })
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(asked.error, "火山网关返回 HTTP 500")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 2)
+      assert.equal(entry.attemptedAt, T0 + 30_000)
+
+      // two minutes after that failure the retry runs and the key is refused
+      clock.advance(2 * 60_000)
+      mode = "refuse"
+      _resetUsageMemory(cacheFile)
+      const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const refused = await useUsage(p2)
+      assert.equal(usageCalls(gw), 12)
+      assert.equal(refused.signIn, "expired")
+      assert.match(refused.error, /HTTP 401/)
+      assert.deepEqual(refused.windows, [])
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.refused, true)
+
+      // refusal is not hidden by the backoff: still reported as expired sign-in
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p3 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const refusedAgain = await useUsage(p3)
+      assert.equal(usageCalls(gw), 12)
+      assert.equal(refusedAgain.signIn, "expired")
+      assert.match(refusedAgain.error, /HTTP 401/)
+      assert.deepEqual(refusedAgain.windows, [])
+    }
+  )
+})
+
+test("usage cache: a partial read is shown, retried after backoff, and reset once complete", async () => {
+  let weekDown = true
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (weekDown && call.path === "/v1/usage/by-model" && call.query.window === "week") {
+        return { status: 500, text: "boom" }
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const clock = makeClock(T0)
+      const cacheFile = freshCacheFile()
+      const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const partial = await useUsage(p0)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(partial.error, undefined)
+      assert.equal(partial.user, CONSUMER)
+      assert.equal(partial.windows[0].display, "7 积分")
+      assert.equal(partial.windows[1].display, "Credit 暂不可用")
+      assert.equal(partial.windows[2].display, "120 积分")
+      assert.equal(partial.windows[3].display, "今日 4.5M tokens · 1,234 次请求 · 缓存命中 80%")
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 1)
+      assert.equal(entry.updatedAt, T0)
+      assert.equal(entry.reading.credits.week, null)
+      assert.equal(entry.lastError, "火山网关返回的用量数据不完整")
+
+      // inside the 1-minute backoff the partial reading is served from cache
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const cached = await useUsage(p1)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(cached.windows[1].display, "Credit 暂不可用")
+
+      // 1 minute after the partial attempt the week endpoint answers: full reset
+      weekDown = false
+      clock.advance(30_000)
+      _resetUsageMemory(cacheFile)
+      const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const full = await useUsage(p2)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(full.error, undefined)
+      assert.equal(full.windows[1].display, "25 积分")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.updatedAt, clock())
+      assert.equal(entry.lastError, "")
+      assert.equal(entry.reading.credits.week, CREDIT_WEEK)
+    }
+  )
+})
+
+test("usage refresh: asked and the card action read immediately; the action's follow-up hook reuses that read", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+
+    // usageOpts.asked (hosts that pass it) bypasses the interval
+    clock.advance(10 * 60_000)
+    const asked = await useUsage(p, KEY, { asked: true })
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(asked.error, undefined)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 10 * 60_000)
+
+    // the card action "refresh" bypasses the interval too
+    clock.advance(5 * 60_000)
+    const refreshed = await useAction(p)
+    assert.match(refreshed.message, /用量已刷新/)
+    assert.equal(refreshed.messages.zh, "用量已刷新")
+    assert.equal(usageCalls(gw), 12)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 15 * 60_000)
+
+    // magpie reads the card again right after the action: served from the fresh cache
+    const followUp = await useUsage(p)
+    assert.equal(usageCalls(gw), 12)
+    assert.equal(followUp.windows[0].display, "7 积分")
+
+    // unknown actions and an already-cancelled action touch neither the gateway nor the cache
+    const unknown = await useAction(p, "bogus")
+    assert.match(unknown.message, /未知操作：bogus/)
+    const ac = new AbortController()
+    ac.abort()
+    const cancelled = await useAction(p, "refresh", { signal: ac.signal })
+    assert.equal(cancelled.message, "已取消")
+    assert.equal(usageCalls(gw), 12)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 15 * 60_000)
+  })
+})
+
+test("usage refresh: a hook called again sooner than magpie's minute cache is a manual read, with a short grace window", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+
+    // 20 s later: magpie's one-minute login cache could only have been cleared by a user action
+    clock.advance(20_000)
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 20_000)
+
+    // 5 s later (e.g. the Usage page opened right after a read): inside the grace window, cached
+    clock.advance(5_000)
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+
+    // a minute after that hook is an ordinary poll again: no extra read inside the interval
+    clock.advance(60_000)
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+    clock.advance(60_000)
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+  })
+})
+
+test("usage cache: the reading is rebuilt with the current options on every call", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p0)
+    assert.equal(usageCalls(gw), 4)
+
+    clock.advance(5 * 60_000)
+
+    // limits and the Tokens switch belong to the plugin's options, not the stored reading
+    const p1 = await configured(
+      { baseUrl: gw.root, now: clock, cacheFile, dailyCreditLimit: 50 },
+      { magpie: { option: () => false } }
+    )
+    const limited = await useUsage(p1)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(limited.windows.length, 3)
+    assert.equal(limited.user, CONSUMER)
+    assert.equal(limited.windows[0].limit, 50)
+    assert.equal(limited.windows[0].used, (CREDIT_TODAY / 50) * 100)
+    assert.equal(limited.windows[0].display, "7 / 50 积分")
+
+    const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile, limits: { [CONSUMER]: { weekly: 100 } } })
+    const perAccount = await useUsage(p2)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(perAccount.windows.length, 4)
+    assert.equal(perAccount.user, CONSUMER)
+    assert.equal(perAccount.windows[1].limit, 100)
+    assert.equal(perAccount.windows[1].used, (CREDIT_WEEK / 100) * 100)
+    assert.equal(perAccount.windows[1].display, "25 / 100 积分")
+  })
+})
+
+test("usage cache: a corrupt state file is replaced; accounts share the file without storing raw keys", async () => {
+  const routes = { [KEY]: gatewayRoutes(), [OTHER_KEY]: gatewayRoutes({ key: OTHER_KEY }) }
+  await withGateway(
+    (call) => {
+      const key = (call.headers.authorization ?? "").replace(/^Bearer /, "")
+      return (routes[key] ?? (() => ({ status: 401, text: "Consumer authentication failed." })))(call)
+    },
+    async (gw) => {
+      const clock = makeClock(T0)
+      const corruptFile = freshCacheFile()
+      fs.writeFileSync(corruptFile, "{not json", "utf8")
+      const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile: corruptFile })
+      const u0 = await useUsage(p0)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(u0.windows[0].display, "7 积分")
+      const repaired = readState(corruptFile)
+      assert.equal(repaired.version, 1)
+      assert.equal(Object.keys(repaired.accounts).length, 1)
+      assert.equal(stateEntries(corruptFile)[0].updatedAt, T0)
+
+      clock.advance(30_000)
+      _resetUsageMemory(corruptFile)
+      const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile: corruptFile })
+      await useUsage(p1)
+      assert.equal(usageCalls(gw), 4, "the repaired cache is served normally")
+
+      // two keys share one cache file, each with its own entry
+      const shared = freshCacheFile()
+      const before = usageCalls(gw)
+      const p2 = await configured({ baseUrl: gw.root, now: clock, cacheFile: shared })
+      await useUsage(p2, KEY)
+      await useUsage(p2, OTHER_KEY)
+      assert.equal(usageCalls(gw) - before, 8)
+      const state = readState(shared)
+      assert.equal(Object.keys(state.accounts).length, 2)
+      const raw = fs.readFileSync(shared, "utf8")
+      assert.equal(raw.includes(KEY), false)
+      assert.equal(raw.includes(OTHER_KEY), false)
+
+      _resetUsageMemory(shared)
+      const p3 = await configured({ baseUrl: gw.root, now: clock, cacheFile: shared })
+      await useUsage(p3, KEY)
+      await useUsage(p3, OTHER_KEY)
+      assert.equal(usageCalls(gw) - before, 8, "both accounts are served from the shared cache")
+    }
+  )
+})
+
+test("usage cache: when the cache file cannot be written, state stays in memory for the host's life", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    fs.mkdirSync(cacheFile) // a directory where the file should be
+    const p0 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const first = await useUsage(p0)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(first.windows[0].display, "7 积分")
+
+    clock.advance(30_000)
+    const p1 = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const second = await useUsage(p1)
+    assert.equal(usageCalls(gw), 4, "the in-memory entry still caches the reading")
+    assert.equal(second.windows[0].display, "7 积分")
+    assert.equal(fs.statSync(cacheFile).isDirectory(), true)
+  })
+})
+
+test("usage cache: a fresh sign-in clears that account's cached reading", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(stateEntries(cacheFile).length, 1)
+
+    clock.advance(10 * 60_000)
+    const res = await p.hooks.auth.methods[0].authorize({ key: KEY })
+    assert.equal(res.type, "success")
+    assert.equal(stateEntries(cacheFile).length, 0)
+
+    const after = await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(after.windows[0].display, "7 积分")
+    assert.equal(stateEntries(cacheFile).length, 1)
+  })
+})
+
+test("usage cache: concurrent reads of one account share a single upstream round", async () => {
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => (call.path.startsWith("/v1/usage/") ? { ...routes(call), delayMs: 60 } : routes(call)),
+    async (gw) => {
+      const clock = makeClock(T0)
+      const p = await configured({ baseUrl: gw.root, now: clock })
+      const [a, b, c] = await Promise.all([useUsage(p), useUsage(p), useUsage(p)])
+      assert.equal(usageCalls(gw), 4)
+      for (const u of [a, b, c]) {
+        assert.equal(u.error, undefined)
+        assert.equal(u.windows[0].display, "7 积分")
+      }
+    }
+  )
+})
+
+test("usage cache: default and relative cacheFile paths resolve from the host's working directory", () => {
+  const before = process.cwd()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "volcano-gateway-cwd-"))
+  try {
+    process.chdir(dir)
+    assert.equal(resolveUsageStateFile(), path.join(dir, USAGE_STATE_FILE))
+    assert.equal(resolveUsageStateFile(""), path.join(dir, USAGE_STATE_FILE))
+    assert.equal(resolveUsageStateFile("   "), path.join(dir, USAGE_STATE_FILE))
+    assert.equal(resolveUsageStateFile(null), path.join(dir, USAGE_STATE_FILE))
+    assert.equal(resolveUsageStateFile(USAGE_STATE_FILE), path.join(dir, USAGE_STATE_FILE))
+    assert.equal(resolveUsageStateFile("nested/usage.json"), path.join(dir, "nested", "usage.json"))
+    assert.equal(resolveUsageStateFile("  nested/usage.json  "), path.join(dir, "nested", "usage.json"))
+  } finally {
+    process.chdir(before)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  const abs = freshCacheFile()
+  assert.equal(resolveUsageStateFile(abs), path.resolve(abs))
+  assert.equal(resolveUsageStateFile(`  ${abs}  `), path.resolve(abs))
+})
+
+test("usage cache: deleting or corrupting the cache file clears the reading even in the same host", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0)
+
+    // delete while the host's in-memory mirror is clean: the next hook must refetch
+    clock.advance(10 * 60_000)
+    fs.rmSync(cacheFile, { force: true })
+    const afterDelete = await useUsage(p)
+    assert.equal(usageCalls(gw), 8)
+    assert.equal(afterDelete.windows[0].display, "7 积分")
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 10 * 60_000)
+
+    // corrupt it: treated as an empty cache, refetched, and repaired
+    clock.advance(10 * 60_000)
+    fs.writeFileSync(cacheFile, "{not json", "utf8")
+    const afterCorrupt = await useUsage(p)
+    assert.equal(usageCalls(gw), 12)
+    assert.equal(afterCorrupt.windows[0].display, "7 积分")
+    assert.equal(readState(cacheFile).version, 1)
+    assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 20 * 60_000)
+  })
+})
+
+test("usage cache: a fresh sign-in cannot be undone by an old cache file when writing fails", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    fs.mkdirSync(cacheFile) // writes fail: the file path is a directory
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+
+    // sign in while writes fail: the deletion is only in memory, with a tombstone
+    clock.advance(10 * 60_000)
+    const res = await p.hooks.auth.methods[0].authorize({ key: KEY })
+    assert.equal(res.type, "success")
+
+    // the old account entry turns up on disk again (e.g. the file becomes writable)
+    fs.rmSync(cacheFile, { recursive: true, force: true })
+    const id = usageAccountId(p.info.api, KEY)
+    const stale = {
+      version: 1,
+      accounts: {
+        [id]: {
+          reading: { credits: { today: 99, week: 99, month: 99 }, consumer: CONSUMER, tokens: null },
+          updatedAt: T0,
+          attemptedAt: T0,
+          day: "2026-12-17",
+          failures: 0,
+          lastError: "",
+          refused: false,
+        },
+      },
+    }
+    fs.writeFileSync(cacheFile, JSON.stringify(stale), "utf8")
+
+    const after = await useUsage(p)
+    assert.equal(usageCalls(gw), 8, "the forgotten entry is not served from the stale file")
+    assert.equal(after.windows[0].display, "7 积分")
+    const [entry] = stateEntries(cacheFile)
+    assert.equal(entry.updatedAt, T0 + 10 * 60_000)
+    assert.equal(entry.reading.credits.today, CREDIT_TODAY)
+  })
+})
+
+test("usage cache: a refusal stays reported until a successful read, even after later failures", async () => {
+  let mode = "ok"
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (call.path.startsWith("/v1/usage/")) {
+        if (mode === "refuse") return { status: 401, text: "Consumer authentication failed." }
+        if (mode === "fail") return { status: 500, text: "boom" }
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const clock = makeClock(T0)
+      const cacheFile = freshCacheFile()
+      const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p)
+      assert.equal(usageCalls(gw), 4)
+
+      clock.advance(60 * 60_000)
+      mode = "refuse"
+      const refused = await useUsage(p)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(refused.signIn, "expired")
+      assert.match(refused.error, /HTTP 401/)
+      assert.deepEqual(refused.windows, [])
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.refused, true)
+      assert.equal(entry.failures, 1)
+      assert.equal(entry.updatedAt, T0)
+      assert.match(entry.lastError, /HTTP 401/)
+
+      // the next retry fails with a plain 500: still an expired sign-in, never the old reading
+      clock.advance(60_000)
+      mode = "fail"
+      const failed = await useUsage(p)
+      assert.equal(usageCalls(gw), 12)
+      assert.equal(failed.signIn, "expired")
+      assert.match(failed.error, /HTTP 401/)
+      assert.deepEqual(failed.windows, [])
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.refused, true)
+      assert.equal(entry.failures, 2)
+      assert.equal(entry.updatedAt, T0)
+      assert.match(entry.lastError, /HTTP 401/)
+
+      // only a successful read signs the account back in
+      clock.advance(2 * 60_000)
+      mode = "ok"
+      const recovered = await useUsage(p)
+      assert.equal(usageCalls(gw), 16)
+      assert.equal(recovered.error, undefined)
+      assert.equal(recovered.signIn, undefined)
+      assert.equal(recovered.windows[0].display, "7 积分")
+      ;[entry] = stateEntries(cacheFile)
+      assert.equal(entry.refused, false)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.lastError, "")
+      assert.equal(entry.updatedAt, T0 + 63 * 60_000)
+    }
+  )
+})
+
+test("usage cache: a read finishing after UTC+8 midnight is dated and served on the new day", async () => {
+  const start = Date.UTC(2026, 11, 17, 15, 59, 59) // 2026-12-18 00:00:02 UTC+8 once bumped
+  const clock = makeClock(start)
+  let bumped = false
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (!bumped && call.path.startsWith("/v1/usage/")) {
+        bumped = true
+        clock.advance(3000)
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const cacheFile = freshCacheFile()
+      const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const first = await useUsage(p)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(first.error, undefined)
+      assert.equal(first.windows[0].display, "7 积分")
+      let [entry] = stateEntries(cacheFile)
+      assert.equal(entry.day, "2026-12-18")
+      assert.equal(entry.updatedAt, start + 3000)
+      assert.equal(entry.attemptedAt, start + 3000)
+
+      // magpie's follow-up read right after the response takes the cache, not another round
+      const second = await useUsage(p)
+      assert.equal(usageCalls(gw), 4)
+      assert.equal(second.error, undefined)
+      assert.equal(second.windows[0].display, "7 积分")
+    }
+  )
+})
+
+test("usage cache: a slow manual read's follow-up hook falls inside the grace window", async () => {
+  const clock = makeClock(T0)
+  let arms = false
+  let bumped = false
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (arms && !bumped && call.path.startsWith("/v1/usage/")) {
+        bumped = true
+        clock.advance(16_000)
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const cacheFile = freshCacheFile()
+      const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      await useUsage(p)
+      assert.equal(usageCalls(gw), 4)
+
+      clock.advance(10 * 60_000)
+      arms = true
+      const manual = await useUsage(p, KEY, { asked: true })
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(manual.error, undefined)
+      assert.equal(stateEntries(cacheFile)[0].updatedAt, T0 + 10 * 60_000 + 16_000)
+
+      const followUp = await useUsage(p)
+      assert.equal(usageCalls(gw), 8, "the follow-up read is still cached after a slow read")
+      assert.equal(followUp.windows[0].display, "7 积分")
+    }
+  )
+})
+
+test("usage cache: concurrent cache-hit calls are not mistaken for a manual refresh", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+
+    clock.advance(10 * 60_000)
+    const all = await Promise.all([useUsage(p), useUsage(p), useUsage(p)])
+    assert.equal(usageCalls(gw), 4)
+    for (const u of all) {
+      assert.equal(u.error, undefined)
+      assert.equal(u.windows[0].display, "7 积分")
+    }
+  })
+})
+
+test("usage cache: a slower older read does not overwrite a newer attempt", async () => {
+  const clock = makeClock(T0)
+  let slowFirst = true
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => {
+      if (slowFirst && call.path.startsWith("/v1/usage/")) {
+        slowFirst = false
+        return { ...routes(call), delayMs: 150 }
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const cacheFile = freshCacheFile()
+      const slow = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const fast = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+
+      const slowPromise = useUsage(slow)
+      await until(() => usageCalls(gw) >= 4)
+      clock.advance(60 * 60_000) // the newer attempt happens an hour later on the same clock
+      const refreshed = await useAction(fast)
+      assert.match(refreshed.message, /用量已刷新/)
+      assert.equal(usageCalls(gw), 8)
+
+      const slowResult = await slowPromise
+      assert.equal(slowResult.error, undefined)
+      assert.equal(slowResult.windows[0].display, "7 积分")
+      const [entry] = stateEntries(cacheFile)
+      assert.equal(entry.updatedAt, T0 + 60 * 60_000)
+      assert.equal(entry.attemptedAt, T0 + 60 * 60_000)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.refused, false)
+    }
+  )
+})
+
+test("usage cache: a future-dated cache entry is replaced by the next read", async () => {
+  await withGateway(gatewayRoutes(), async (gw) => {
+    const clock = makeClock(T0)
+    const cacheFile = freshCacheFile()
+    const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+    const id = usageAccountId(p.info.api, KEY)
+    const future = Date.UTC(2100, 0, 1)
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          [id]: {
+            reading: { credits: { today: 99, week: 99, month: 99 }, consumer: CONSUMER, tokens: null },
+            updatedAt: future,
+            attemptedAt: future,
+            day: "2100-01-01",
+            failures: 0,
+            lastError: "",
+            refused: false,
+          },
+        },
+      }),
+      "utf8"
+    )
+    const u = await useUsage(p)
+    assert.equal(usageCalls(gw), 4)
+    assert.equal(u.windows[0].display, "7 积分")
+    const [entry] = stateEntries(cacheFile)
+    assert.equal(entry.updatedAt, T0)
+    assert.equal(entry.attemptedAt, T0)
+    assert.equal(entry.day, "2026-12-17")
+    assert.equal(entry.reading.credits.today, CREDIT_TODAY)
+  })
+})
+
+test("usage cache: a fresh sign-in discards a read started before it", async () => {
+  const clock = makeClock(T0)
+  const routes = gatewayRoutes()
+  let slowRefusal = true
+  await withGateway(
+    (call) => {
+      if (slowRefusal && call.path.startsWith("/v1/usage/")) {
+        slowRefusal = false
+        return { status: 401, text: "Consumer authentication failed.", delayMs: 120 }
+      }
+      return routes(call)
+    },
+    async (gw) => {
+      const cacheFile = freshCacheFile()
+      const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const pending = useUsage(p)
+      await until(() => usageCalls(gw) >= 4)
+
+      const res = await p.hooks.auth.methods[0].authorize({ key: KEY })
+      assert.equal(res.type, "success")
+      const after = await useUsage(p)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(after.error, undefined)
+      assert.equal(after.signIn, undefined)
+      assert.equal(after.windows[0].display, "7 积分")
+
+      const old = await pending
+      assert.deepEqual(old, {})
+      const [entry] = stateEntries(cacheFile)
+      assert.equal(entry.refused, false)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.day, "2026-12-17")
+      assert.equal(entry.updatedAt, T0)
+      assert.equal(entry.reading.credits.today, CREDIT_TODAY)
+    }
+  )
+})
+
+test("usage cache: a new caller after a cancelled read starts its own request", async () => {
+  const clock = makeClock(T0)
+  const routes = gatewayRoutes()
+  await withGateway(
+    (call) => (call.path.startsWith("/v1/usage/") ? { ...routes(call), delayMs: 80 } : routes(call)),
+    async (gw) => {
+      const cacheFile = freshCacheFile()
+      const p = await configured({ baseUrl: gw.root, now: clock, cacheFile })
+      const ac = new AbortController()
+      const first = useUsage(p, KEY, { signal: ac.signal })
+      await until(() => usageCalls(gw) >= 4)
+      ac.abort()
+      assert.deepEqual(await first, {})
+
+      const second = await useUsage(p)
+      assert.equal(usageCalls(gw), 8)
+      assert.equal(second.error, undefined)
+      assert.equal(second.windows[0].display, "7 积分")
+      const [entry] = stateEntries(cacheFile)
+      assert.equal(entry.failures, 0)
+      assert.equal(entry.updatedAt, T0)
+    }
+  )
+})
+
+test("usage cache: concurrent processes updating the cache do not lose accounts", async () => {
+  const cacheFile = freshCacheFile()
+  const storeUrl = pathToFileURL(fileURLToPath(new URL("../store.mjs", import.meta.url))).href
+  const code = [
+    `import { updateUsageAccount } from ${JSON.stringify(storeUrl)}`,
+    "const [file, label] = process.argv.slice(1)",
+    "for (let i = 0; i < 8; i++) {",
+    `  const t = ${T0} + i`,
+    "  updateUsageAccount(file, label + '-' + i, () => ({",
+    "    reading: { credits: { today: i, week: null, month: null }, consumer: '', tokens: null },",
+    "    updatedAt: t, attemptedAt: t, day: '2026-12-17', failures: 0, lastError: '', refused: false,",
+    "  }))",
+    "}",
+  ].join("\n")
+  const run = (label) =>
+    execFileAsync(process.execPath, ["--input-type=module", "-e", code, cacheFile, label], {
+      cwd: os.tmpdir(),
+      timeout: 10_000,
+    })
+  await Promise.all([run("A"), run("B")])
+  const state = readState(cacheFile)
+  assert.equal(Object.keys(state.accounts).length, 16)
+  for (const label of ["A", "B"]) {
+    for (let i = 0; i < 8; i++) assert.ok(state.accounts[`${label}-${i}`], `${label}-${i} kept`)
+  }
 })
 
 test("getJson: statuses, timeouts, caller aborts and non-JSON bodies", async () => {

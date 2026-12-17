@@ -11,6 +11,7 @@
     "index.mjs",
     "core.mjs",
     "seed.mjs",
+    "store.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -38,6 +39,7 @@
   },
   "magpie": {
     "name": "火山网关",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImxhdmEiIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjRkZCMzQ3Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI0ZGNEQxQyIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPGNpcmNsZSBjeD0iMzIiIGN5PSIyOSIgcj0iMjUiIGZpbGw9IiNGRkYwRTAiLz4KICA8cGF0aCBkPSJNNSA1NSAyMyAxN2MxLjgtNC4xIDE2LjItNC4xIDE4IDBsMTggMzhaIiBmaWxsPSIjMjczNzREIi8+CiAgPHBhdGggZD0iTTIzIDE3YzEuOC00LjEgMTYuMi00LjEgMTggMGwtNC4yIDguOC00LjgtNS4zLTQuOCA1LjNaIiBmaWxsPSJ1cmwoI2xhdmEpIi8+CiAgPHBhdGggZD0iTTE5IDMyYzIuNCAzLjIgNS42IDMuMiA4IDAgMi40IDMuMiA1LjYgMy4yIDggMCAyLjQgMy4yIDUuNiAzLjIgOCAwbC0zLjQgNy4yYy0yLjEgMS45LTQuNCAxLjktNi42IDAtMi4yIDEuOS00LjUgMS45LTYuNyAwLTIuMiAxLjktNC41IDEuOS02LjYgMFoiIGZpbGw9IiNGRkM4NTciLz4KICA8cGF0aCBkPSJNMzAgNDFjMi4yIDQuNiA2LjYgNy40IDEyIDguMi00LjQgMi05LjIgMS42LTEyLTEuMi0yLjggMi44LTcuNiAzLjItMTIgMS4yIDUuNC0uOCA5LjgtMy42IDEyLTguMloiIGZpbGw9InVybCgjbGF2YSkiLz4KPC9zdmc+Cg==",
     "summary": {
       "zh": "火山网关：API Key 登录并校验，实时拉取模型目录（Credit 系数、上下文、推理档位、图片输入），显示今日 / 本周 / 本月 Credit 用量窗口（可选限额）与今日 Token 用量。",
       "en": "Volcano Gateway: API-key sign-in, the live model catalog (Credit multipliers, context windows, reasoning levels, image input), Today / This week / This month Credit usage windows with optional limits, and today's token usage."
@@ -47,7 +49,9 @@
       "dailyCreditLimit": 0,
       "weeklyCreditLimit": 0,
       "monthlyCreditLimit": 0,
-      "limits": {}
+      "limits": {},
+      "usageRefreshMinutes": 60,
+      "cacheFile": ""
     }
   }
 }
