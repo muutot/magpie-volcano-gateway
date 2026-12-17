@@ -1,0 +1,53 @@
+{
+  "name": "magpie-volcano-gateway",
+  "version": "0.2.0",
+  "description": "Volcano Gateway (火山网关) provider plugin for magpie: API-key sign-in, the gateway's live model catalog with Credit multipliers and reasoning levels, and Today / This week / This month Credit usage windows.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "core.mjs",
+    "seed.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.mjs test/plugin.test.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "volcano-gateway",
+    "volceapi",
+    "volcengine"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/muutot/magpie-volcano-gateway.git"
+  },
+  "homepage": "https://github.com/muutot/magpie-volcano-gateway",
+  "bugs": {
+    "url": "https://github.com/muutot/magpie-volcano-gateway/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "magpie": {
+    "name": "火山网关",
+    "summary": {
+      "zh": "火山网关：API Key 登录并校验，实时拉取模型目录（Credit 系数、上下文、推理档位、图片输入），显示今日 / 本周 / 本月 Credit 用量窗口（可选限额）与今日 Token 用量。",
+      "en": "Volcano Gateway: API-key sign-in, the live model catalog (Credit multipliers, context windows, reasoning levels, image input), Today / This week / This month Credit usage windows with optional limits, and today's token usage."
+    },
+    "options": {
+      "baseUrl": "",
+      "dailyCreditLimit": 0,
+      "weeklyCreditLimit": 0,
+      "monthlyCreditLimit": 0,
+      "limits": {}
+    }
+  }
+}
